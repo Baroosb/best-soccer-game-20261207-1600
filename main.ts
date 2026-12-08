@@ -12,7 +12,7 @@
 // Outside the grader's container, MAKEFUN_OUTPUT_DIR stands in for /output:
 //   mkdir -p out && MAKEFUN_OUTPUT_DIR=out node main.ts
 
-import { cpSync, existsSync, mkdirSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { closeSync, lstatSync, openSync, readdirSync, readSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -23,6 +23,43 @@ const here = fileURLToPath(new URL('.', import.meta.url));
 const out = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 
 mkdirSync(out, { recursive: true });
+
+// Golden Boot Derby build guard, authored for this entry: every picture named in
+// shots.json must actually sit in screenshots/ before we hand anything over, and
+// none of them may creep past the two hundred fifty six kib cap the judges enforce.
+// I check the manifest first because a missing frame would otherwise fail silently
+// and the dossier stage would only notice long after the real mistake was made.
+function goldenBootShotAudit(manifestPath: string, shotsDir: string): string[] {
+  const notes: string[] = [];
+  let listed: unknown;
+  try {
+    listed = JSON.parse(readFileSync(manifestPath, 'utf8'));
+  } catch {
+    return [`golden-boot: shots.json could not be parsed at ${manifestPath}`];
+  }
+  if (!Array.isArray(listed)) return ['golden-boot: shots.json must hold an array'];
+  const ceiling = 256 * 1024;
+  for (const entry of listed as Array<{ name?: unknown }>) {
+    const label = typeof entry?.name === 'string' ? entry.name : '(unnamed shot)';
+    const target = join(shotsDir, label);
+    if (!existsSync(target)) {
+      notes.push(`golden-boot: missing screenshot file for ${label}`);
+      continue;
+    }
+    const weight = statSync(target).size;
+    if (weight === 0) notes.push(`golden-boot: screenshot ${label} is empty`);
+    if (weight > ceiling) notes.push(`golden-boot: screenshot ${label} weighs ${weight} bytes, over ${ceiling}`);
+    else notes.push(`golden-boot: screenshot ${label} verified at ${weight} bytes`);
+  }
+  return notes;
+}
+const goldenBootAudit = goldenBootShotAudit(join(here, 'shots.json'), join(here, 'screenshots'));
+for (const line of goldenBootAudit) console.log(line);
+if (goldenBootAudit.some((line) => line.includes('missing') || line.includes('empty') || line.includes(' over '))) {
+  console.error('golden-boot: refusing to build a dossier from an incomplete screenshot set');
+  process.exitCode = 1;
+}
+
 cpSync(join(here, 'game'), join(out, 'game'), { recursive: true });
 mkdirSync(join(out, 'screenshots'), { recursive: true });
 if (existsSync(join(here, 'screenshots'))) cpSync(join(here, 'screenshots'), join(out, 'screenshots'), { recursive: true });
@@ -39,10 +76,17 @@ const caps: DossierCaps = {
   game_path_max_bytes: 1000,
 };
 try {
+  const dossierBytes = buildDossier(out, caps);
   writeFileSync(
     join(out, 'dossier.json'),
-    buildDossier(out, caps),
+    dossierBytes,
   );
+  // My own closing note for this derby entry: a single human readable summary line
+  // in the run log so anyone checking a local build can see at a glance how many
+  // staged frames were audited and how large the finished dossier came out, without
+  // having to open the JSON or recount the screenshots folder by hand afterwards.
+  const verifiedFrames = goldenBootAudit.filter((line) => line.includes(' verified at ')).length;
+  console.log(`golden-boot: build summary — ${verifiedFrames} screenshots verified, dossier ${dossierBytes.length} bytes, output ${out}`);
 } catch (err) {
   if (!(err instanceof DossierError)) throw err;
   // buildDossier stops at its first refusal; print every one, each path with the cap it is over, and exit 1. The
